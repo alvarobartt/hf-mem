@@ -49,8 +49,12 @@ def test_residual_stream_count_alias() -> None:
 
 
 @pytest.mark.parametrize("cache_width", [0.5625, 1, 2])
-def test_quantized_cache_preserves_recurrent_and_convolution_precision(cache_width: float) -> None:
+@pytest.mark.parametrize("precision", ["bfloat16", "float8_e4m3fn"])
+def test_quantized_cache_preserves_recurrent_and_convolution_precision(
+    cache_width: float, precision: str
+) -> None:
     config = llama_config(
+        dtype=precision,
         linear_num_value_heads=4,
         linear_num_key_heads=2,
         linear_key_head_dim=16,

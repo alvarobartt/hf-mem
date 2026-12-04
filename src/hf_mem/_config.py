@@ -361,7 +361,7 @@ def _cdiv(a: int, b: int) -> int:
 
 def _state(config: dict[str, Any], dtype_bytes: float) -> tuple[int, int]:
     precision = config.get("dtype") or config.get("torch_dtype")
-    dtype_bytes = _BYTES.get(_downcast_f32(_TORCH.get(str(precision), "")), max(2, dtype_bytes))
+    dtype_bytes = max(2, _BYTES.get(_downcast_f32(_TORCH.get(str(precision), "")), dtype_bytes))
     speculative = config.get("num_speculative_tokens") or 0
     hidden = config.get("hidden_size") or 0
     ssm_bytes = (
