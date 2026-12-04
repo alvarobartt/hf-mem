@@ -3,7 +3,17 @@ from typing import Any
 
 from hf_mem._weights import Weights
 
-KV_CACHE_DTYPES = ["auto", "bfloat16", "float16", "fp8", "fp8_ds_mla", "fp8_e4m3", "fp8_e5m2", "fp8_inc"]
+KV_CACHE_DTYPES = [
+    "auto",
+    "bfloat16",
+    "float16",
+    "fp8",
+    "fp8_ds_mla",
+    "fp8_e4m3",
+    "fp8_e5m2",
+    "fp8_inc",
+    "nvfp4",
+]
 MAX_NUM_BATCHED_TOKENS = 8192
 BLOCK_SIZE = 16
 _BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1, "F8_E5M2": 1, "FP8_DS_MLA": 1, "I8": 1}
@@ -30,6 +40,7 @@ _ALIASES = {
         "seq_length",
     ),
     "sliding_window": ("sliding_window", "sliding_window_size", "attention_window_size"),
+    "hc_mult": ("hc_mult", "hc_count"),
 }
 _DEFAULTS: dict[str, dict[str, Any]] = {
     "gemma2": {
@@ -200,6 +211,10 @@ def text_config(config: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def kv_dtype(config: dict[str, Any], requested: str, weights: Weights, warnings: list[str]) -> str:
+    if requested == "nvfp4":
+        if config.get("kv_lora_rank") or config.get("compress_ratios"):
+            raise RuntimeError("NVFP4 latent-attention cache layouts are not supported.")
+        return "NVFP4"
     if requested in {"fp8_e5m2", "fp8_e4m3"}:
         return requested.upper().replace("FP8", "F8")
     if requested == "fp8_ds_mla" or (requested == "auto" and isinstance(config.get("dsa_config"), dict)):
@@ -217,6 +232,8 @@ def kv_dtype(config: dict[str, Any], requested: str, weights: Weights, warnings:
     if config.get("compress_ratios"):
         return "F8_E4M3"
     quantization = config.get("quantization_config") or {}
+    if quantization.get("kv_cache_quant_algo") == "NVFP4":
+        return kv_dtype(config, "nvfp4", weights, warnings)
     scheme = quantization.get("kv_cache_scheme") or {}
     if scheme.get("num_bits") == 8 or quantization.get("kv_cache_quant_algo") == "FP8":
         return "F8_E4M3"
@@ -343,6 +360,9 @@ def _cdiv(a: int, b: int) -> int:
 
 
 def _state(config: dict[str, Any], dtype_bytes: float) -> tuple[int, int]:
+    precision = config.get("dtype") or config.get("torch_dtype")
+    dtype_bytes = _BYTES.get(_downcast_f32(_TORCH.get(str(precision), "")), max(2, dtype_bytes))
+    speculative = config.get("num_speculative_tokens") or 0
     hidden = config.get("hidden_size") or 0
     ssm_bytes = (
         4
@@ -352,7 +372,9 @@ def _state(config: dict[str, Any], dtype_bytes: float) -> tuple[int, int]:
     if heads := config.get("linear_num_value_heads"):
         key_heads = config.get("linear_num_key_heads") or heads
         key_dim, value_dim = config.get("linear_key_head_dim") or 0, config.get("linear_value_head_dim") or 0
-        conv = (2 * key_heads * key_dim + heads * value_dim) * ((config.get("linear_conv_kernel_dim") or 4) - 1)
+        conv = (2 * key_heads * key_dim + heads * value_dim) * (
+            (config.get("linear_conv_kernel_dim") or 4) - 1 + speculative
+        )
         return int(conv * dtype_bytes + heads * key_dim * value_dim * ssm_bytes), (
             3 if config.get("linear_attn_config") else 2
         )
@@ -366,6 +388,52 @@ def _state(config: dict[str, Any], dtype_bytes: float) -> tuple[int, int]:
     if cache := config.get("conv_L_cache"):
         return int(hidden * (cache - 1) * dtype_bytes), 2
     return 0, 2
+
+
+def mtp_config(config: dict[str, Any], speculative: dict[str, Any]) -> dict[str, Any]:
+    declared = config.get("mtp")
+    if not isinstance(declared, dict):
+        raise RuntimeError(
+            "MTP estimation requires an explicit `mtp` layer configuration in checkpoint metadata."
+        )
+    draft = normalize({**config, **declared})
+    layers, types = declared.get("num_hidden_layers"), declared.get("layer_types")
+    if type(layers) is not int or layers < 1 or not isinstance(types, list) or len(types) != layers:
+        raise RuntimeError("MTP estimation requires `mtp.num_hidden_layers` and matching `mtp.layer_types`.")
+    for key in (
+        "mtp",
+        "loop_config",
+        "per_layer_config",
+        "num_kv_shared_layers",
+        "kv_sharing_modes",
+        "kv_source_layers",
+        "indexer_types",
+        "local_layer_ids",
+        "no_rope_layers",
+    ):
+        draft.pop(key, None)
+    draft["num_speculative_tokens"] = speculative["num_speculative_tokens"]
+    return cache_config(draft)
+
+
+def _compressed_indexer(config: dict[str, Any], length: int) -> int:
+    ratio, dimension = config["indexer_compress_ratio"], config["indexer_head_dim"]
+    if type(ratio) is not int or ratio < 1 or type(dimension) is not int or dimension < 1:
+        raise RuntimeError(
+            "Compressed indexers require positive integer compression ratios and head dimensions."
+        )
+    dtype = config.get("indexer_kv_dtype", "auto")
+    if dtype not in {"auto", "bf16", "fp8"}:
+        raise RuntimeError("Compressed indexer cache dtype must be auto, bf16 or fp8.")
+    width = 1 if dtype == "fp8" else 2
+    heads = config.get("indexer_kv_heads") or 1
+    raw = 2 * _cdiv(dimension, 4) * 4
+    rope = config.get("rope_parameters") or config.get("rope_scaling") or {}
+    if isinstance(rope, dict) and rope.get("mrope_section"):
+        raw += 3 * 8
+    retained = _cdiv(ratio + (config.get("num_speculative_tokens") or 0), ratio) * ratio
+    indexed = sum(kind in {"full", "sliding"} for kind in layer_kinds(config))
+    return indexed * heads * (_cdiv(length, ratio) * dimension * width + retained * raw)
 
 
 def kv_heads(config: dict[str, Any]) -> int:
@@ -508,6 +576,44 @@ def kv_cache(
     full_sliding_window_cache: bool = False,
 ) -> tuple[int, dict[str, int]]:
     config = cache_config(config)
+    if draft := config.pop("_mtp_cache", None):
+        size, counts = kv_cache(
+            config,
+            dtype,
+            max_model_len,
+            batch_size,
+            batched_tokens,
+            tensor_parallel_size,
+            full_sliding_window_cache,
+        )
+        extra, layers = kv_cache(
+            draft,
+            dtype,
+            max_model_len,
+            batch_size,
+            batched_tokens,
+            tensor_parallel_size,
+            full_sliding_window_cache,
+        )
+        return size + extra, {
+            kind: counts.get(kind, 0) + layers.get(kind, 0) for kind in dict.fromkeys((*counts, *layers))
+        }
+    if config.get("indexer_compress_ratio"):
+        indexer = _compressed_indexer(config, max_model_len) * batch_size * tensor_parallel_size
+        config.pop("indexer_compress_ratio")
+        config.pop("index_head_dim", None)
+        size, layers = kv_cache(
+            config,
+            dtype,
+            max_model_len,
+            batch_size,
+            batched_tokens,
+            tensor_parallel_size,
+            full_sliding_window_cache,
+        )
+        return size + indexer, layers
+    if dtype == "NVFP4" and (config.get("kv_lora_rank") or config.get("compress_ratios")):
+        raise RuntimeError("NVFP4 latent-attention cache layouts are not supported.")
     if packed := _packed_mla(config, dtype, max_model_len, batch_size, tensor_parallel_size):
         return packed
     if (
@@ -624,6 +730,14 @@ def kv_cache(
     sliding_pages = _cdiv(sliding_tokens, BLOCK_SIZE) + (sliding_tokens < max_model_len)
     dtype_bytes = _BYTES.get(dtype, 2)
     token, full_token = int(width * dtype_bytes), int(full_width * dtype_bytes)
+    if dtype == "NVFP4":
+        dimensions = (
+            config.get("swa_head_dim") or head_dim,
+            config.get("global_head_dim") or head_dim,
+        )
+        if any(dimension % 16 for dimension in dimensions):
+            raise RuntimeError("NVFP4 cache head dimensions must be divisible by 16.")
+        token, full_token = width * 9 // 16, full_width * 9 // 16
     if not state:
         size = full * _cdiv(max_model_len, BLOCK_SIZE) * full_token + sliding * sliding_pages * token
         return (size * BLOCK_SIZE + _short_conv(config, dtype_bytes)) * batch_size + indexer, layers

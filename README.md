@@ -61,7 +61,7 @@ $ uvx hf-mem zai-org/GLM-5.3-Flash
 └─────────────────┴─────────────────────────────────────┘
 ```
 
-Generative models default to the context length in `config.json` and one sequence. Set `--max-model-len`, `--batch-size` and `--kv-cache-dtype` (e.g. `fp8`) to estimate your workload; automatic cache precision follows the model config.
+Generative models default to the context length in `config.json` and one sequence. Set `--max-model-len`, `--batch-size` and `--kv-cache-dtype` (e.g. `fp8` or `nvfp4`) to match your workload; automatic cache precision follows the model config. Compressed indexers have a separate `--indexer-kv-dtype`, and `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'` includes MTP when its draft layers are declared in the checkpoint.
 
 ```console
 $ uvx hf-mem Qwen/Qwen3.8-27B --max-model-len 32768 --batch-size 4

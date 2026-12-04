@@ -278,14 +278,16 @@ def test_compressed_attention_workspace_grows_with_context(dimension: int, ranks
     assert auxiliary == long
 
 
-def test_wide_residual_streams_reserve_graph_storage() -> None:
+@pytest.mark.parametrize("compressed", [False, True])
+def test_wide_residual_streams_reserve_graph_storage(compressed: bool) -> None:
     config = {
         "num_hidden_layers": 16,
         "num_attention_heads": 32,
         "hidden_size": 4096,
         "head_dim": 128,
-        "compress_ratios": [4, 32] * 8,
     }
+    if compressed:
+        config["compress_ratios"] = [4, 32] * 8
     options: dict[str, Any] = dict(
         moe=False, hybrid=False, tokens=8192, gpu_type="nvidia-h200", max_num_seqs=1024
     )

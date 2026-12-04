@@ -83,3 +83,18 @@ def test_only_verified_family_root_mtp_weights_are_excluded(
     assert result.weights.bytes == main + auxiliary - (8192 if family != "llama" else 0)
     assert any("prediction head" in warning for warning in result.warnings) == (family != "llama")
     assert result.components["codec"].bytes == auxiliary
+
+
+def test_declared_mtp_weights_are_loaded_only_for_speculation(tmp_path: Path) -> None:
+    write_json(
+        str(tmp_path / "config.json"),
+        llama_config(mtp={"num_hidden_layers": 1, "layer_types": ["full_attention"]}),
+    )
+    size = write_safetensors(
+        str(tmp_path / "model.safetensors"),
+        {"model.norm.weight": ("BF16", [256]), "mtp.layers.0.weight": ("BF16", [16, 256])},
+    )
+    ordinary = estimate(str(tmp_path))
+    speculative = estimate(str(tmp_path), speculative_config={"method": "mtp", "num_speculative_tokens": 1})
+    assert ordinary.weights.bytes == size - 8192
+    assert speculative.weights.bytes == size

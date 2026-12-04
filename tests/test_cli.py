@@ -116,6 +116,49 @@ def test_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str
     assert data["total"] == data["weights"]["bytes"] + data["kv_cache"]["bytes"] + data["overhead"]["bytes"]
 
 
+def test_nvfp4_indexer_and_mtp_options(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    write_json(
+        str(Path(model) / "config.json"),
+        llama_config(
+            indexer_compress_ratio=4,
+            indexer_head_dim=128,
+            mtp={"num_hidden_layers": 1, "layer_types": ["full_attention"]},
+        ),
+    )
+    for sharing in (False, True):
+        code, out, err = cli(
+            monkeypatch,
+            capsys,
+            model,
+            "--kv-cache-dtype",
+            "nvfp4",
+            "--attention-config.indexer_kv_dtype",
+            "fp8",
+            "--speculative-config",
+            json.dumps(
+                {"method": "mtp", "num_speculative_tokens": 1, "index_share_for_mtp_iteration": sharing}
+            ),
+            "-o",
+            "json",
+        )
+        assert code == 0 and not err
+        data = json.loads(out)
+        assert data["kv_cache"]["dtype"] == "NVFP4"
+        assert data["kv_cache"]["layers"]["full"] == 5
+        assert data["kv_cache"]["bytes"] == 5 * (1024 * 2 * 2 * 18 + 256 * 128 + 8 * 128 * 2)
+
+
+def test_mtp_requires_declared_draft_geometry(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    code, _, err = cli(
+        monkeypatch, capsys, model, "--speculative-config", '{"method":"mtp","num_speculative_tokens":1}'
+    )
+    assert code == 1 and "requires an explicit `mtp` layer configuration" in err
+
+
 def test_sglang_cache_pool_option(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
 ) -> None:
