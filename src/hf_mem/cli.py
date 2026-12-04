@@ -99,6 +99,19 @@ def main() -> None:
         f"Safetensors: {', '.join(KV_CACHE_DTYPES)}. GGUF: {', '.join(t.lower() for t in CACHE_TYPES)}. ONNX: set by the graph.",
     )
     parser.add_argument(
+        "--indexer-kv-dtype",
+        "--attention-config.indexer_kv_dtype",
+        dest="indexer_kv_dtype",
+        choices=("auto", "bf16", "fp8"),
+        default="auto",
+        help="Compressed indexer cache precision, separate from the attention KV cache.",
+    )
+    parser.add_argument(
+        "--speculative-config",
+        type=json.loads,
+        help="MTP JSON configuration with method=mtp and num_speculative_tokens; requires checkpoint draft metadata.",
+    )
+    parser.add_argument(
         "--gpu-memory",
         help="Memory per GPU: bare numbers or GiB are binary, GB is decimal, e.g. `8x141` or `8x139.8GiB`.",
     )
@@ -265,6 +278,8 @@ def main() -> None:
                 dtype=args.dtype,
                 swa_full_tokens_ratio=args.swa_full_tokens_ratio,
                 mem_fraction_static=args.mem_fraction_static,
+                indexer_kv_dtype=args.indexer_kv_dtype,
+                speculative_config=args.speculative_config,
             )
         )
     except (RuntimeError, HubError) as e:

@@ -426,7 +426,7 @@ async def read_components(
         excluded_bytes = sum(skipped_mtp.get(path, 0) for path in component_paths)
         if excluded_bytes and warnings is not None:
             warnings.append(
-                f"Qwen3.5 ordinary decoding does not load the root `mtp.*` prediction head; "
+                f"Ordinary decoding does not load the root `mtp.*` prediction head; "
                 f"{excluded_bytes / (1 << 20):.2f} MiB of checkpoint weights are excluded. "
                 "Speculative decoding with an MTP draft requires additional memory."
             )

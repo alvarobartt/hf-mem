@@ -19,6 +19,101 @@ def test_gqa() -> None:
     assert layers == {"full": 4, "sliding": 0, "state": 0, "none": 0}
 
 
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+@pytest.mark.parametrize("dimension", [64, 128, 256])
+def test_nvfp4_cache_includes_per_head_block_scales(ranks: int, dimension: int) -> None:
+    config = llama_config(head_dim=dimension)
+    size, layers = _config.kv_cache(config, "NVFP4", 1025, 2, tensor_parallel_size=ranks)
+    vector = dimension // 2 + dimension // 16
+    assert size == 4 * 1040 * 2 * max(2, ranks) * vector * 2
+    assert layers["full"] == 4
+
+
+def test_nvfp4_rejects_unsupported_layouts() -> None:
+    with pytest.raises(RuntimeError, match="divisible by 16"):
+        kv(llama_config(head_dim=65), "NVFP4")
+    with pytest.raises(RuntimeError, match="latent-attention"):
+        kv(llama_config(kv_lora_rank=512), "NVFP4")
+
+
+def test_nvfp4_automatic_precision_requires_checkpoint_metadata() -> None:
+    config = llama_config(indexer_compress_ratio=4, indexer_head_dim=128)
+    assert _config.kv_dtype(config, "auto", Weights(), []) == "BF16"
+    config["quantization_config"] = {"kv_cache_quant_algo": "NVFP4"}
+    assert _config.kv_dtype(config, "auto", Weights(), []) == "NVFP4"
+
+
+def test_residual_stream_count_alias() -> None:
+    assert _config.normalize(llama_config(hc_count=4))["hc_mult"] == 4
+    assert _config.normalize(llama_config(hc_mult=2, hc_count=4))["hc_mult"] == 2
+
+
+@pytest.mark.parametrize("cache_width", [0.5625, 1, 2])
+@pytest.mark.parametrize("precision", ["bfloat16", "float8_e4m3fn"])
+def test_quantized_cache_preserves_recurrent_and_convolution_precision(
+    cache_width: float, precision: str
+) -> None:
+    config = llama_config(
+        dtype=precision,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype="float32",
+        num_speculative_tokens=2,
+    )
+    size, _ = _config._state(config, cache_width)
+    assert size == (2 * 2 * 16 + 4 * 32) * 5 * 2 + 4 * 16 * 32 * 4
+
+
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+@pytest.mark.parametrize("dtype,width", [("auto", 2), ("bf16", 2), ("fp8", 1)])
+def test_compressed_indexer_is_separate_from_attention_precision_and_replicated(
+    ranks: int, dtype: str, width: int
+) -> None:
+    config = llama_config(layer_types=["linear_attention"] * 3 + ["full_attention"], linear_num_value_heads=4)
+    indexed = {
+        **config,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 128,
+        "indexer_kv_heads": 1,
+        "indexer_kv_dtype": dtype,
+        "rope_parameters": {"mrope_section": [4, 4, 4]},
+        "num_speculative_tokens": 1,
+    }
+    base = _config.kv_cache(config, "NVFP4", 1025, 2, tensor_parallel_size=ranks)[0]
+    size = _config.kv_cache(indexed, "NVFP4", 1025, 2, tensor_parallel_size=ranks)[0]
+    assert size - base == (257 * 128 * width + 8 * (128 * 2 + 3 * 8)) * 2 * ranks
+
+
+def test_mtp_cache_uses_declared_draft_dimensions_without_sharing_kv() -> None:
+    config = _config.cache_config(
+        llama_config(
+            mtp={"num_hidden_layers": 1, "layer_types": ["full_attention"], "head_dim": 64},
+            indexer_compress_ratio=4,
+            indexer_head_dim=128,
+            indexer_kv_dtype="fp8",
+        )
+    )
+    draft = _config.mtp_config(config, {"num_speculative_tokens": 1, "index_share_for_mtp_iteration": True})
+    result = _config.kv_cache({**config, "_mtp_cache": draft}, "NVFP4", 1024, 1)
+    base = _config.kv_cache(config, "NVFP4", 1024, 1)[0]
+    expected = 1024 * 2 * 2 * (64 // 2 + 64 // 16) + 256 * 128 + 8 * 128 * 2
+    assert result[0] == base + expected
+    assert result[1] == {"full": 5, "sliding": 0, "state": 0, "none": 0}
+    assert "_mtp_cache" not in config
+
+
+def test_compressed_indexer_dimension_alias_and_missing_geometry() -> None:
+    config = llama_config(indexer_compress_ratio=4, index_head_dim=128)
+    size = kv(config)[0]
+    assert size == kv({**config, "indexer_head_dim": 128})[0]
+    config.pop("index_head_dim")
+    with pytest.raises(RuntimeError, match="positive integer compression ratios and head dimensions"):
+        kv(config)
+
+
 @pytest.mark.parametrize("passes", [1, 2, 4])
 @pytest.mark.parametrize("ranks", [1, 4])
 def test_repeated_layers_match_explicit_cache_slots(passes: int, ranks: int) -> None:

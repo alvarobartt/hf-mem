@@ -429,8 +429,8 @@ def decoder(
             buffers += min(tokens, 4) * (keys + (config.get("sliding_window") or 0) + tokens) * head_dim * 2
             if config.get("index_head_dim"):
                 activations += min(tokens, capacity) * keys * 4
-        if streams > 1:
-            graphs = max(graphs, 4 * layers * bounded_capacity * (hidden * streams + intermediate / n))
+    if streams > 1 and engine == "vllm":
+        graphs = max(graphs, 4 * layers * bounded_capacity * (hidden * streams + intermediate / n))
     if engine == "vllm":
         communication = 1.0 if hopper else 0.65 if fast else 0.1
     else:

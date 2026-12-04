@@ -567,6 +567,8 @@ async def _estimate_safetensors(
     dtype: str | None,
     swa_full_tokens_ratio: float | None,
     mem_fraction_static: float | None,
+    indexer_kv_dtype: str,
+    speculative_config: dict[str, Any] | None,
 ) -> Estimate | None:
     files = source.files
     config_task = asyncio.ensure_future(source.json("config.json")) if "config.json" in files else None
@@ -630,8 +632,12 @@ async def _estimate_safetensors(
             warnings,
             quantization,
             bool((_config.text_config(config) or config).get("tie_word_embeddings")),
-            (_config.text_config(config) or config).get("model_type")
-            in {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"},
+            speculative_config is None
+            and (
+                (_config.text_config(config) or config).get("model_type")
+                in {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
+                or isinstance((_config.text_config(config) or config).get("mtp"), dict)
+            ),
             prefixes,
             tensor_metadata,
             skipped_weights,
@@ -797,6 +803,17 @@ async def _estimate_safetensors(
             estimate.components[name], experts.get(name, {}), text, warnings
         )
     text = _config.cache_config(text)
+    if indexer_kv_dtype != "auto" and not text.get("indexer_compress_ratio"):
+        raise RuntimeError("Indexer precision overrides require compressed-indexer checkpoint metadata.")
+    if indexer_kv_dtype != "auto":
+        text["indexer_kv_dtype"] = indexer_kv_dtype
+    if speculative_config is not None:
+        text["num_speculative_tokens"] = speculative_config["num_speculative_tokens"]
+        text["_mtp_cache"] = _config.mtp_config(text, speculative_config)
+        warnings.append(
+            "MTP includes the checkpoint draft weights and separate draft cache; "
+            "index selection reuse does not share KV storage. Speculative runtime workspaces may vary."
+        )
     length = max_model_len or text.get("max_position_embeddings")
     if not isinstance(length, int):
         warnings.append(
@@ -876,6 +893,16 @@ async def _estimate_safetensors(
         )
 
     size, layers = cache(length)
+    if (
+        engine == "vllm"
+        and dtype == "NVFP4"
+        and layers["state"]
+        and (max_num_seqs is None or max_num_seqs > batch_size)
+    ):
+        warnings.append(
+            "Hybrid cache pools may need spare slots for `--max-num-seqs`; "
+            "a manually limited cache pool can fail startup even when the requested batch fits."
+        )
     if (
         engine == "sglang"
         and layers["full"]
@@ -1070,11 +1097,35 @@ async def arun(
     language_model_only: bool = False,
     swa_full_tokens_ratio: float | None = None,
     mem_fraction_static: float | None = None,
+    indexer_kv_dtype: str = "auto",
+    speculative_config: dict[str, Any] | None = None,
 ) -> Estimate | Listing:
     engine = engine.lower() if engine is not None else None
     gpu_type = _overhead.normalize_gpu_type(gpu_type) if gpu_type is not None else None
     if engine not in {None, "vllm", "sglang"}:
         raise RuntimeError("`--engine` must be vllm or sglang for Safetensors overhead.")
+    if indexer_kv_dtype not in {"auto", "bf16", "fp8"}:
+        raise RuntimeError("`--indexer-kv-dtype` must be auto, bf16 or fp8.")
+    if speculative_config is not None:
+        if (
+            not isinstance(speculative_config, dict)
+            or speculative_config.get("method") != "mtp"
+            or type(speculative_config.get("num_speculative_tokens")) is not int
+            or speculative_config["num_speculative_tokens"] < 1
+            or set(speculative_config) - {"method", "num_speculative_tokens", "index_share_for_mtp_iteration"}
+            or (
+                "index_share_for_mtp_iteration" in speculative_config
+                and type(speculative_config["index_share_for_mtp_iteration"]) is not bool
+            )
+        ):
+            raise RuntimeError(
+                "`--speculative-config` supports method=mtp, a positive integer num_speculative_tokens "
+                "and optional index_share_for_mtp_iteration."
+            )
+    if indexer_kv_dtype != "auto" or speculative_config is not None or kv_cache_dtype == "nvfp4":
+        if format not in {None, "safetensors"}:
+            raise RuntimeError("NVFP4, indexer precision and MTP options require Safetensors.")
+        format = "safetensors"
     for name, value in (
         ("swa-full-tokens-ratio", swa_full_tokens_ratio),
         ("mem-fraction-static", mem_fraction_static),
@@ -1176,6 +1227,8 @@ async def arun(
             dtype,
             swa_full_tokens_ratio,
             mem_fraction_static,
+            indexer_kv_dtype,
+            speculative_config,
         ):
             for other, found in (("GGUF", gguf), ("ONNX", onnx)):
                 if found and format is None and file is None:
@@ -1223,6 +1276,8 @@ def run(
     language_model_only: bool = False,
     swa_full_tokens_ratio: float | None = None,
     mem_fraction_static: float | None = None,
+    indexer_kv_dtype: str = "auto",
+    speculative_config: dict[str, Any] | None = None,
 ) -> Estimate | Listing:
     try:
         asyncio.get_running_loop()
@@ -1249,6 +1304,8 @@ def run(
                 dtype=dtype,
                 swa_full_tokens_ratio=swa_full_tokens_ratio,
                 mem_fraction_static=mem_fraction_static,
+                indexer_kv_dtype=indexer_kv_dtype,
+                speculative_config=speculative_config,
             )
         )
     raise RuntimeError(

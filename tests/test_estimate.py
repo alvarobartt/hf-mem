@@ -25,6 +25,12 @@ from hf_mem import arun, run
         ({"gpu_memory_utilization": float("nan")}, "must be in"),
         ({"gpu_memory_utilization": float("inf")}, "must be in"),
         ({"dtype": "float8"}, "--dtype"),
+        ({"indexer_kv_dtype": "nvfp4"}, "--indexer-kv-dtype"),
+        ({"speculative_config": []}, "--speculative-config"),
+        ({"speculative_config": {"method": "draft", "num_speculative_tokens": 1}}, "--speculative-config"),
+        ({"speculative_config": {"method": "mtp", "num_speculative_tokens": True}}, "--speculative-config"),
+        ({"speculative_config": {"method": "mtp", "num_speculative_tokens": 0}}, "--speculative-config"),
+        ({"kv_cache_dtype": "nvfp4", "format": "gguf"}, "require Safetensors"),
     ],
 )
 @pytest.mark.parametrize("asynchronous", [False, True])

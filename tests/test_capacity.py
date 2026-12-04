@@ -374,3 +374,20 @@ def test_selected_topology_breakdown_matches_the_fit(
     assert f"{engine.upper()} REFERENCE" not in table(result)
     assert "ALLOCATION BUDGET" not in table(result)
     assert result.to_dict()["total"] == result.fit.required
+
+
+def test_packed_hybrid_cache_warns_about_manually_restricted_pools(tmp_path: Path) -> None:
+    write_json(
+        str(tmp_path / "config.json"),
+        llama_config(
+            layer_types=["linear_attention"] * 3 + ["full_attention"],
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+        ),
+    )
+    write_safetensors(str(tmp_path / "model.safetensors"), {"model.norm.weight": ("BF16", [256])})
+    ordinary = estimate(str(tmp_path), kv_cache_dtype="nvfp4")
+    single = estimate(str(tmp_path), kv_cache_dtype="nvfp4", max_num_seqs=1)
+    assert any("manually limited cache pool" in warning for warning in ordinary.warnings)
+    assert not any("manually limited cache pool" in warning for warning in single.warnings)
