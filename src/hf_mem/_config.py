@@ -417,7 +417,8 @@ def mtp_config(config: dict[str, Any], speculative: dict[str, Any]) -> dict[str,
 
 
 def _compressed_indexer(config: dict[str, Any], length: int) -> int:
-    ratio, dimension = config["indexer_compress_ratio"], config["indexer_head_dim"]
+    ratio = config["indexer_compress_ratio"]
+    dimension = config.get("indexer_head_dim") or config.get("index_head_dim")
     if type(ratio) is not int or ratio < 1 or type(dimension) is not int or dimension < 1:
         raise RuntimeError(
             "Compressed indexers require positive integer compression ratios and head dimensions."
@@ -427,6 +428,8 @@ def _compressed_indexer(config: dict[str, Any], length: int) -> int:
         raise RuntimeError("Compressed indexer cache dtype must be auto, bf16 or fp8.")
     width = 1 if dtype == "fp8" else 2
     heads = config.get("indexer_kv_heads") or 1
+    if type(heads) is not int or heads < 1:
+        raise RuntimeError("Compressed indexers require a positive integer KV head count.")
     raw = 2 * _cdiv(dimension, 4) * 4
     rope = config.get("rope_parameters") or config.get("rope_scaling") or {}
     if isinstance(rope, dict) and rope.get("mrope_section"):

@@ -101,6 +101,15 @@ def test_mtp_cache_uses_declared_draft_dimensions_without_sharing_kv() -> None:
     assert "_mtp_cache" not in config
 
 
+def test_compressed_indexer_dimension_alias_and_missing_geometry() -> None:
+    config = llama_config(indexer_compress_ratio=4, index_head_dim=128)
+    size = kv(config)[0]
+    assert size == kv({**config, "indexer_head_dim": 128})[0]
+    config.pop("index_head_dim")
+    with pytest.raises(RuntimeError, match="positive integer compression ratios and head dimensions"):
+        kv(config)
+
+
 @pytest.mark.parametrize("passes", [1, 2, 4])
 @pytest.mark.parametrize("ranks", [1, 4])
 def test_repeated_layers_match_explicit_cache_slots(passes: int, ranks: int) -> None:
