@@ -894,6 +894,16 @@ async def _estimate_safetensors(
 
     size, layers = cache(length)
     if (
+        engine == "vllm"
+        and dtype == "NVFP4"
+        and layers["state"]
+        and (max_num_seqs is None or max_num_seqs > batch_size)
+    ):
+        warnings.append(
+            "Hybrid cache pools may need spare slots for `--max-num-seqs`; "
+            "a manually limited cache pool can fail startup even when the requested batch fits."
+        )
+    if (
         engine == "sglang"
         and layers["full"]
         and layers["sliding"]
