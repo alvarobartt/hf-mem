@@ -5,6 +5,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
+from hf_mem import _families
 from hf_mem._source import gather
 from hf_mem._weights import Weights, choices
 
@@ -13,7 +14,8 @@ PREFIX_READ = 1 << 17
 MAX_READ = 256 << 20
 LISTING_READ = 16 << 20
 SHARD = re.compile(r"-(\d+)-of-(\d+)\.gguf$")
-_SKIP = ("mmproj", "imatrix")
+# Files llama.cpp never loads as the model (`gguf_filename_is_model` in `common/download.cpp`)
+_SIDECARS = ("imatrix", "mmproj", "mtp-", "dflash-", "eagle3-", "dspark-")
 _QUANT = re.compile(
     r"(?:UD-)?(?:I?Q\d\w*?|T?Q\d_\d|[BM]?F\d+|NVFP4|MXFP4(?:_MOE)?)(?=(?:-\d+-of-\d+)?\.gguf$)", re.I
 )
@@ -60,6 +62,9 @@ CACHE_TYPES = ("F16", "BF16", "F32", "Q8_0", "Q4_0", "Q4_1", "IQ4_NL", "Q5_0", "
 
 _SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 _SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "gemma3n": 5, "cohere2": 4}
+# `LLM_FFN_EXPS_REGEX`, the experts `--cpu-moe` and `--n-cpu-moe` keep in host memory
+_EXPERTS = re.compile(r"\.ffn_(?:up|down|gate|gate_up)_(?:ch)?exps")
+_LAYER = re.compile(r"^blk\.(\d+)\.")
 
 
 _U64 = struct.Struct("<Q").unpack_from
@@ -116,9 +121,16 @@ def _value(buf: bytes, offset: int, kind: int, keep: bool) -> tuple[Any, int]:
 @dataclass
 class Header:
     metadata: dict[str, Any]
-    weights: Weights
+    tensors: list[tuple[str, str, int, int]]
     data_start: int
+
+
+@dataclass
+class Placement:
+    metadata: dict[str, Any]
+    weights: Weights = field(default_factory=Weights)
     offloaded: Weights = field(default_factory=Weights)
+    skipped: int = 0
 
 
 def _metadata(buf: bytes, prefix: bool = False, partial: bool = False) -> tuple[dict[str, Any], int, int, bool]:
@@ -144,35 +156,53 @@ def _metadata(buf: bytes, prefix: bool = False, partial: bool = False) -> tuple[
 
 def parse_header(buf: bytes, file_size: int) -> Header:
     metadata, offset, tensor_count, _ = _metadata(buf)
-    tensors, names = [], set()
+    infos = []
     for _ in range(tensor_count):
         tensor, offset = _value(buf, offset, 8, True)
-        names.add(tensor)
         (dims,) = _unpack("<I", buf, offset)
         shape = _unpack(f"<{dims}Q", buf, offset + 4)
         offset += 4 + 8 * dims
         kind, data_offset = _unpack("<IQ", buf, offset)
         offset += 12
-        tensors.append((data_offset, kind, math.prod(shape), tensor))
+        infos.append((data_offset, kind, math.prod(shape), tensor))
 
     alignment = metadata.get("general.alignment", 32)
     data_start = -(-offset // alignment) * alignment
-    tensors.sort()
-    ends = [t[0] for t in tensors[1:]] + [file_size - data_start]
-    weights, offloaded = Weights(), Weights()
-    for (start, kind, params, tensor), end in zip(tensors, ends):
-        name, nbytes = (
-            (TYPES[kind][0], -(-params // TYPES[kind][1]) * TYPES[kind][2])
-            if kind in TYPES
-            else (f"TYPE_{kind}", end - start)
-        )
-        # llama.cpp keeps the token embeddings in host memory, and a copy on the GPU when tied to the output
-        if tensor == "token_embd.weight":
-            offloaded.add(name, params, nbytes)
-            if "output.weight" in names:
-                continue
-        weights.add(name, params, nbytes)
-    return Header(metadata, weights, data_start, offloaded)
+    infos.sort()
+    ends = [t[0] for t in infos[1:]] + [file_size - data_start]
+    tensors = [
+        (tensor, TYPES[kind][0], params, -(-params // TYPES[kind][1]) * TYPES[kind][2])
+        if kind in TYPES
+        else (tensor, f"TYPE_{kind}", params, end - start)
+        for (start, kind, params, tensor), end in zip(infos, ends)
+    ]
+    return Header(metadata, tensors, data_start)
+
+
+def place(headers: list[Header], cpu_moe: bool = False, n_cpu_moe: int = 0) -> Placement:
+    metadata = headers[0].metadata
+    arch = metadata.get("general.architecture")
+    blocks = metadata.get(f"{arch}.block_count") or 0
+    nextn = metadata.get(f"{arch}.nextn_predict_layers") or 0
+    # llama.cpp skips the MTP (NextN) layers unless speculative decoding uses them
+    trunk = blocks - nextn if 0 < nextn < blocks else math.inf
+    tensors = [t for header in headers for t in header.tensors]
+    family = _families.gguf(arch)
+    head_copy = family.llama_cpp_head_copy and all(t[0] != "output.weight" for t in tensors)
+    placement = Placement(metadata)
+    for name, dtype, params, nbytes in tensors:
+        layer = int(match[1]) if (match := _LAYER.match(name)) else -1
+        if layer >= trunk:
+            placement.skipped += nbytes
+        elif name.startswith("token_embd.") or (family.llama_cpp_host and family.llama_cpp_host.search(name)):
+            placement.offloaded.add(dtype, params, nbytes)
+            if head_copy and name.startswith("token_embd."):
+                placement.weights.add(dtype, params, nbytes)
+        elif _EXPERTS.search(name) and (cpu_moe or 0 <= layer < n_cpu_moe):
+            placement.offloaded.add(dtype, params, nbytes)
+        else:
+            placement.weights.add(dtype, params, nbytes)
+    return placement
 
 
 async def read_header(source: Any, path: str) -> Header:
@@ -226,7 +256,7 @@ async def read_metadata(source: Any, path: str) -> tuple[dict[str, Any], bool]:
 
 def gguf_paths(files: dict[str, int]) -> list[str]:
     return sorted(
-        p for p in files if p.endswith(".gguf") and not any(t in os.path.basename(p).lower() for t in _SKIP)
+        p for p in files if p.endswith(".gguf") and not any(t in os.path.basename(p) for t in _SIDECARS)
     )
 
 
@@ -346,10 +376,5 @@ def kv_cache(
     return int((tokens * KV_DTYPES[dtype] + recurrent * state) * batch_size), layers
 
 
-async def read_group(source: Any, paths: list[str]) -> Header:
-    headers = await gather(*(read_header(source, p) for p in paths))
-    weights, offloaded = Weights(), Weights()
-    for header in headers:
-        weights.merge(header.weights)
-        offloaded.merge(header.offloaded)
-    return Header(headers[0].metadata, weights, headers[0].data_start, offloaded)
+async def read_group(source: Any, paths: list[str], cpu_moe: bool = False, n_cpu_moe: int = 0) -> Placement:
+    return place(await gather(*(read_header(source, p) for p in paths)), cpu_moe, n_cpu_moe)

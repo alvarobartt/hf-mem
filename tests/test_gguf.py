@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,9 @@ def test_single_file(tmp_path: Path) -> None:
 def test_listing_uses_file_sizes_and_per_file_metadata(tmp_path: Path) -> None:
     for quant in ("Q4_K_M", "Q8_0"):
         write_gguf(str(tmp_path / f"model-{quant}.gguf"), {**ARCH, **TOKENIZER}, TENSORS)
-    write_gguf(str(tmp_path / "mtp-model-Q4_K_M.gguf"), {**ARCH, "llama.block_count": 5, **TOKENIZER}, TENSORS)
+    write_gguf(str(tmp_path / "deep-Q4_K_M.gguf"), {**ARCH, "llama.block_count": 5, **TOKENIZER}, TENSORS)
+    for sidecar in ("mtp-model-Q8_0", "dflash-model-Q8_0", "model.imatrix"):
+        write_gguf(str(tmp_path / f"{sidecar}.gguf"), {**ARCH, **TOKENIZER}, TENSORS)
     for i in (1, 2):
         write_gguf(str(tmp_path / f"BF16/model-BF16-0000{i}-of-00002.gguf"), {**ARCH, **TOKENIZER}, TENSORS[:2])
     write_gguf(str(tmp_path / "mmproj-model-F16.gguf"), ARCH, TENSORS)
@@ -59,14 +62,14 @@ def test_listing_uses_file_sizes_and_per_file_metadata(tmp_path: Path) -> None:
     files = {some(f.file): f for f in result.files}
     assert sorted(files) == [
         "BF16/model-BF16.gguf",
+        "deep-Q4_K_M.gguf",
         "model-Q4_K_M.gguf",
         "model-Q8_0.gguf",
-        "mtp-model-Q4_K_M.gguf",
     ]
     single = estimate(str(tmp_path), file="model-Q4_K_M.gguf")
     assert abs(files["model-Q4_K_M.gguf"].weights.bytes - single.weights.bytes) < 1024
     assert (
-        some(files["mtp-model-Q4_K_M.gguf"].kv_cache).bytes
+        some(files["deep-Q4_K_M.gguf"].kv_cache).bytes
         == 5 / 4 * some(files["model-Q4_K_M.gguf"].kv_cache).bytes
     )
     bf16 = estimate(str(tmp_path), file="BF16")
@@ -266,3 +269,65 @@ def test_llama_cpp_keeps_the_token_embeddings_on_the_cpu(tmp_path: Path) -> None
     assert some(separate.offloaded).bytes == some(tied.offloaded).bytes == embd_bytes
     assert separate.weights.bytes == output_bytes + q_bytes
     assert tied.weights.bytes == embd_bytes + q_bytes
+
+
+def test_llama_cpp_placement_follows_the_model_family(tmp_path: Path) -> None:
+    def f16(*shape: int) -> int:
+        return 2 * math.prod(shape)
+
+    write_gguf(
+        str(tmp_path / "split" / "m-00001-of-00002.gguf"),
+        {"general.architecture": "qwen4exp", "qwen4exp.block_count": 4, "qwen4exp.nextn_predict_layers": 1},
+        [("token_embd.weight", 1, [256, 1000]), ("per_layer_token_embd.weight", 1, [256, 4000])],
+    )
+    write_gguf(
+        str(tmp_path / "split" / "m-00002-of-00002.gguf"),
+        {"split.count": 2},
+        [
+            ("output.weight", 1, [256, 1000]),
+            ("blk.0.attn_q.weight", 1, [256, 256]),
+            ("blk.3.nextn.eh_proj.weight", 1, [512, 256]),
+        ],
+    )
+    write_gguf(
+        str(tmp_path / "encoder" / "m.gguf"),
+        {"general.architecture": "bert", "bert.block_count": 1},
+        [("token_embd.weight", 1, [256, 1000]), ("blk.0.attn_q.weight", 1, [256, 256])],
+    )
+    write_gguf(
+        str(tmp_path / "llama" / "m.gguf"),
+        ARCH,
+        [("token_embd.weight", 1, [256, 1000]), ("per_layer_token_embd.weight", 1, [256, 4000])],
+    )
+
+    split, encoder = estimate(str(tmp_path / "split")), estimate(str(tmp_path / "encoder"))
+    llama = estimate(str(tmp_path / "llama"))
+
+    assert split.weights.bytes == f16(256, 1000) + f16(256, 256)
+    assert some(split.offloaded).bytes == f16(256, 1000 + 4000)
+    assert any(f"layers; {f16(512, 256) / (1 << 20):.2f} MiB" in w for w in split.warnings)
+    assert encoder.weights.bytes == f16(256, 256)
+    assert some(encoder.offloaded).bytes == f16(256, 1000)
+    assert llama.weights.bytes == f16(256, 1000 + 4000)
+
+
+def test_cpu_moe_keeps_the_experts_in_cpu_memory(tmp_path: Path) -> None:
+    experts = [(f"blk.{i}.ffn_{p}_exps.weight", 1, [256, 512, 4]) for i in range(2) for p in ("up", "down")]
+    write_gguf(
+        str(tmp_path / "m.gguf"),
+        {**ARCH, **TOKENIZER},
+        [("token_embd.weight", 1, [256, 1000]), ("output.weight", 1, [256, 1000]), *experts],
+    )
+    layer, embd = 2 * 2 * 256 * 512 * 4, 2 * 256 * 1000
+
+    full = estimate(str(tmp_path))
+    first = estimate(str(tmp_path), n_cpu_moe=1)
+    every = estimate(str(tmp_path), cpu_moe=True)
+
+    assert full.weights.bytes == embd + 2 * layer
+    assert (first.weights.bytes, some(first.offloaded).bytes) == (embd + layer, embd + layer)
+    assert (every.weights.bytes, some(every.offloaded).bytes) == (embd, embd + 2 * layer)
+    with pytest.raises(RuntimeError, match="llama.cpp GGUF options"):
+        run(str(tmp_path), format="safetensors", cpu_moe=True)
+    with pytest.raises(RuntimeError, match="must not be negative"):
+        run(str(tmp_path), n_cpu_moe=-1)

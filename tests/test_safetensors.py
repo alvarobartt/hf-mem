@@ -665,7 +665,10 @@ def test_fp8_scales_are_storage_not_parameters(tmp_path: Path) -> None:
             "model.layers.1.engram.embed.scale": ("F8_E8M0", [1, 1]),
         },
     )
-    write_json(str(tmp_path / "config.json"), llama_config(quantization_config={"quant_method": "fp8"}))
+    write_json(
+        str(tmp_path / "config.json"),
+        llama_config(model_type="deepseek_v41", quantization_config={"quant_method": "fp8"}),
+    )
 
     result = estimate(str(tmp_path))
 
@@ -863,27 +866,40 @@ def test_audio_tokenizers_are_added_as_components(tmp_path: Path) -> None:
     assert result.weights.bytes == model + tokenizer and result.kv_cache is not None
 
 
-def test_engram_and_ngram_tables_are_offloaded_to_cpu(tmp_path: Path) -> None:
-    tensors = {
-        **llama_tensors(),
-        "layers.1.engram.embed.weight": ("F8_E4M3", [1000, 64]),
-        "layers.1.engram.embed.scale": ("F8_E4M3", [1000, 2]),
-        "layers.1.engram.wkv.weight": ("BF16", [64, 64]),
-        "model.layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight": ("BF16", [500, 64]),
-    }
-    write_safetensors(str(tmp_path / "model.safetensors"), tensors)
-    write_json(str(tmp_path / "config.json"), llama_config())
+@pytest.mark.parametrize(
+    "model_type,tables,offloaded_bytes",
+    [
+        (
+            "deepseek_v41",
+            {
+                "layers.1.engram.embed.weight": ("F8_E4M3", [1000, 64]),
+                "layers.1.engram.embed.scale": ("F8_E4M3", [1000, 2]),
+            },
+            1000 * 64 + 1000 * 2,
+        ),
+        (
+            "qwen4_exp",
+            {"model.layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight": ("BF16", [500, 64])},
+            500 * 64 * 2,
+        ),
+    ],
+)
+def test_engram_and_ngram_tables_are_offloaded_to_cpu(
+    tmp_path: Path, model_type: str, tables: dict[str, tuple[str, list[int]]], offloaded_bytes: int
+) -> None:
+    gpu = {**llama_tensors(), "layers.1.engram.wkv.weight": ("BF16", [64, 64])}
+    for name, config in ((model_type, llama_config(model_type=model_type)), ("llama", llama_config())):
+        write_safetensors(str(tmp_path / name / "model.safetensors"), {**gpu, **tables})
+        write_json(str(tmp_path / name / "config.json"), config)
 
-    result = estimate(str(tmp_path))
+    result, llama = estimate(str(tmp_path / model_type)), estimate(str(tmp_path / "llama"))
 
     offloaded = some(result.offloaded)
-    assert offloaded.bytes == 1000 * 64 + 1000 * 2 + 500 * 64 * 2
-    assert "BF16" in result.weights.dtypes and result.weights.bytes == write_safetensors(
-        str(tmp_path / "gpu" / "model.safetensors"),
-        {**llama_tensors(), "layers.1.engram.wkv.weight": ("BF16", [64, 64])},
-    )
+    assert offloaded.bytes == offloaded_bytes
+    assert result.weights.bytes == write_safetensors(str(tmp_path / "gpu" / "model.safetensors"), gpu)
     assert any("pinned host memory" in w for w in result.warnings)
     assert result.to_dict()["offloaded"]["bytes"] == offloaded.bytes
+    assert llama.offloaded is None and llama.weights.bytes == result.weights.bytes + offloaded_bytes
 
 
 def test_suggested_context_fits_the_actual_cache_pages(tmp_path: Path) -> None:

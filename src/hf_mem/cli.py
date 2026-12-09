@@ -196,6 +196,19 @@ def main() -> None:
         help="llama.cpp value-cache dtype; this estimator requires matching K/V types.",
     )
     parser.add_argument(
+        "--cpu-moe",
+        "-cmoe",
+        action="store_true",
+        help="llama.cpp: keep all MoE expert weights in CPU memory. Selects GGUF.",
+    )
+    parser.add_argument(
+        "--n-cpu-moe",
+        "-ncmoe",
+        type=int,
+        default=0,
+        help="llama.cpp: keep the MoE expert weights of the first N layers in CPU memory. Selects GGUF.",
+    )
+    parser.add_argument(
         "--dtype",
         choices=DTYPES,
         help="Floating-point weight and activation dtype for unquantized Safetensors text encoders only. "
@@ -280,6 +293,8 @@ def main() -> None:
                 mem_fraction_static=args.mem_fraction_static,
                 indexer_kv_dtype=args.indexer_kv_dtype,
                 speculative_config=args.speculative_config,
+                cpu_moe=args.cpu_moe,
+                n_cpu_moe=args.n_cpu_moe,
             )
         )
     except (RuntimeError, HubError) as e:

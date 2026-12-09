@@ -19,6 +19,7 @@ Options:
 - `--batch-size N`: concurrent sequences, defaults to 1.
 - `--kv-cache-dtype fp8` (vLLM names for Safetensors, llama.cpp cache types such as `q8_0` for GGUF).
 - `--file <file or variant>` and `--format safetensors|gguf|onnx` to pick the weights.
+- `--cpu-moe` or `--n-cpu-moe N` (GGUF): MoE experts, of all or the first N layers, in CPU memory as llama.cpp does.
 - `--max-num-batched-tokens 2048` on A100s.
 - Gated or private models need `HF_TOKEN` or `--hf-token`.
 

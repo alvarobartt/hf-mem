@@ -187,6 +187,8 @@ For unquantized Safetensors text encoders, `--dtype float16`, `--dtype bfloat16`
 
 GGUF repositories list the available quantizations. Select one with `<model>:Q4_K_M` or `--file`, which also accepts a file, directory or shard. Vision and audio models include the `mmproj` projector and encoder buffers.
 
+The estimate covers GPU memory only, and `hf-mem` knows where llama.cpp keeps each tensor. Lookup tables that stay in host memory, such as the token embeddings and the per-layer embeddings of Qwen4 models (`per_layer_token_embd`), are reported as offloaded and not included in the GPU estimate. The MTP layers are not loaded unless speculative decoding uses them, and `--cpu-moe` or `--n-cpu-moe N` keep the MoE experts (of the first `N` layers) in host memory, as in llama.cpp.
+
 ```console
 $ uvx hf-mem ggml-org/LFM3-1.7B-GGUF
 ┌┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬┬ hf-mem v1.1.3 ┐
