@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from hf_mem import _config, _gguf, _onnx, _overhead, _safetensors
+from hf_mem import _config, _families, _gguf, _onnx, _overhead, _safetensors
 from hf_mem._source import HubError, Progress, gather, open_source
 from hf_mem._version import __version__
 from hf_mem._weights import DTYPES, FLOAT_BYTES, Weights
@@ -272,6 +272,8 @@ async def _estimate_gguf(
     utilization: float,
     full_sliding_window_cache: bool,
     language_model_only: bool,
+    cpu_moe: bool,
+    n_cpu_moe: int,
 ) -> Estimate | Listing:
     groups = _gguf.group_files(_gguf.gguf_paths(source.files))
     if not groups:
@@ -281,8 +283,15 @@ async def _estimate_gguf(
         name, paths = _gguf.select_file(groups, file) if file is not None else next(iter(groups.items()))
         projector = None if language_model_only else _gguf.mmproj(source.files, name)
         header, *extra = await gather(
-            _gguf.read_group(source, paths), *([_gguf.read_group(source, [projector])] if projector else [])
+            _gguf.read_group(source, paths, cpu_moe, n_cpu_moe),
+            *([_gguf.read_group(source, [projector])] if projector else []),
         )
+        if header.skipped:
+            warnings.append(
+                f"Ordinary decoding does not load the MTP (`nextn`) layers; {header.skipped / (1 << 20):.2f} MiB "
+                "of checkpoint weights are excluded. Speculative decoding with `--spec-type draft-mtp` requires "
+                "additional memory."
+            )
         kv = _gguf_kv(header.metadata, max_model_len, batch_size, kv_dtype, full_sliding_window_cache)
         components = {"Model": header.weights, "mmproj": extra[0].weights} if extra else {}
         estimate = Estimate(
@@ -384,6 +393,10 @@ async def _estimate_gguf(
         raise RuntimeError(f"No valid GGUF files found for {source.name}.")
     if gpu_memory is not None:
         warnings.append("`--gpu-memory` is only checked for a single GGUF file, use `--file` to pick one.")
+    if cpu_moe or n_cpu_moe:
+        warnings.append(
+            "`--cpu-moe` and `--n-cpu-moe` only apply to a single GGUF file, use `--file` to pick one."
+        )
     return Listing(source.name, source.revision, source.url, files, warnings)
 
 
@@ -642,6 +655,9 @@ async def _estimate_safetensors(
             tensor_metadata,
             skipped_weights,
             _safetensors.expert_count(_config.text_config(config) or config),
+            _families.transformers(
+                config.get("model_type"), (_config.text_config(config) or {}).get("model_type")
+            ).vllm_host,
         )
         processor: dict[str, Any] = {}
         for result in await gather(*processor_tasks, return_exceptions=True):
@@ -1099,6 +1115,8 @@ async def arun(
     mem_fraction_static: float | None = None,
     indexer_kv_dtype: str = "auto",
     speculative_config: dict[str, Any] | None = None,
+    cpu_moe: bool = False,
+    n_cpu_moe: int = 0,
 ) -> Estimate | Listing:
     engine = engine.lower() if engine is not None else None
     gpu_type = _overhead.normalize_gpu_type(gpu_type) if gpu_type is not None else None
@@ -1139,6 +1157,12 @@ async def arun(
             )
         engine = "sglang"
         format = "safetensors"
+    if n_cpu_moe < 0:
+        raise RuntimeError("`--n-cpu-moe` must not be negative.")
+    if cpu_moe or n_cpu_moe:
+        if format not in {None, "gguf"}:
+            raise RuntimeError("`--cpu-moe` and `--n-cpu-moe` are llama.cpp GGUF options.")
+        format = "gguf"
     if batch_size < 1 or any(
         v is not None and v < 1 for v in (max_model_len, max_num_batched_tokens, max_num_seqs)
     ):
@@ -1206,6 +1230,8 @@ async def arun(
                 gpu_memory_utilization,
                 full_sliding_window_cache,
                 language_model_only,
+                cpu_moe,
+                n_cpu_moe,
             )
         if estimate := await _estimate_safetensors(
             source,
@@ -1278,6 +1304,8 @@ def run(
     mem_fraction_static: float | None = None,
     indexer_kv_dtype: str = "auto",
     speculative_config: dict[str, Any] | None = None,
+    cpu_moe: bool = False,
+    n_cpu_moe: int = 0,
 ) -> Estimate | Listing:
     try:
         asyncio.get_running_loop()
@@ -1306,6 +1334,8 @@ def run(
                 mem_fraction_static=mem_fraction_static,
                 indexer_kv_dtype=indexer_kv_dtype,
                 speculative_config=speculative_config,
+                cpu_moe=cpu_moe,
+                n_cpu_moe=n_cpu_moe,
             )
         )
     raise RuntimeError(

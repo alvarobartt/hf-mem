@@ -14,12 +14,6 @@ PROBE_SIZE = 100_000
 MAX_HEADER_SIZE = 100_000_000
 SHARD = re.compile(r"-\d+-of-\d+(?=\.safetensors$)")
 _MODEL_SHARD = re.compile(r"model-\d+-of-(\d+)\.safetensors")
-# Embedding tables vLLM keeps in pinned host memory (`EngramConfig.cpu_offload`, on by default): the DeepSeek-V4.1
-# Engram tables and the Qwen3.8 / Qwen4Exp per-layer n-gram embeddings
-OFFLOADED = re.compile(
-    r"(?:\.engram\.embed\.(?:weight|scale)|engram_tables\.\d+\.(?:weight|weight_scale_inv)"
-    r"|\.ngram_embedding\.shard_\d+\.weight)$"
-)
 _EXPERT = re.compile(r"(?:^|\.)(?:local_|routed_)?experts?\.(?:(\d+)(?:\.|$))?")
 _QUANT_METADATA = re.compile(
     r"(?:^|[._])(?:weight_(?:scale(?:_2|_inv)?|amax|outer_scale_denominator)|input_scale)$"
@@ -121,7 +115,10 @@ def _matches(module: str, target: str) -> bool:
 
 
 def summarize(
-    raw: bytes, quantization: dict[str, Any] | None = None, num_experts: int | None = None
+    raw: bytes,
+    quantization: dict[str, Any] | None = None,
+    num_experts: int | None = None,
+    host: re.Pattern[str] | None = None,
 ) -> Summary:
     dtypes: dict[str, list[int]] = {}
     experts: dict[tuple[int, str], list[int]] = {}
@@ -189,10 +186,11 @@ def summarize(
             and tensor.endswith(".weight_scale_inv")
         ):
             params = 0
-        entry = (offloaded if OFFLOADED.search(tensor) else dtypes).setdefault(dtype, [0, 0])
+        offload = bool(host and host.search(tensor))
+        entry = (offloaded if offload else dtypes).setdefault(dtype, [0, 0])
         entry[0] += params
         entry[1] += end - start
-        if not OFFLOADED.search(tensor):
+        if not offload:
             largest[dtype] = max(largest.get(dtype, 0), params)
         if expert:
             if expert.group(1) is not None:
@@ -306,6 +304,7 @@ async def read_components(
     tensor_metadata: dict[str, Any] | None = None,
     skipped_weights: dict[str, int] | None = None,
     num_experts: int | None = None,
+    host: re.Pattern[str] | None = None,
 ) -> tuple[dict[str, Weights], dict[str, dict[int, Weights]], Weights]:
     paths = sorted({p for ps in components.values() for p in ps})
     semaphore, probe = asyncio.Semaphore(32), [PROBE_SIZE]
@@ -347,9 +346,9 @@ async def read_components(
                     if name.endswith(("lm_head.weight", "model.embed_tokens.weight"))
                 }
             summaries[path] = (
-                await loop.run_in_executor(pool, summarize, raw, quantization, num_experts)
+                await loop.run_in_executor(pool, summarize, raw, quantization, num_experts, host)
                 if pool
-                else summarize(raw, quantization, num_experts)
+                else summarize(raw, quantization, num_experts, host)
             )
             if tensor_metadata is not None:
                 headers[path] = {k: v for k, v in json.loads(raw).items() if k != "__metadata__"}
