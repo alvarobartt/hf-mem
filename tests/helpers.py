@@ -166,7 +166,7 @@ def _field(number: int, value: int | bytes) -> bytes:
     return _varint(number << 3 | 2) + _varint(len(value)) + value
 
 
-_ONNX_BITS = {1: 32, 2: 8, 7: 64, 10: 16, 16: 16, 22: 4}
+_ONNX_BITS = {1: 32, 2: 8, 7: 64, 10: 16, 16: 16, 22: 4, 24: 8, 25: 2, 26: 2, 27: 6, 28: 6}
 
 
 def write_onnx(

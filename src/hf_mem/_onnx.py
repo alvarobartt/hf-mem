@@ -33,6 +33,11 @@ TYPES = {
     21: ("U4", 4),
     22: ("I4", 4),
     23: ("F4", 4),
+    24: ("F8_E8M0", 8),
+    25: ("U2", 2),
+    26: ("I2", 2),
+    27: ("F6_E2M3", 6),
+    28: ("F6_E3M2", 6),
 }
 _VARIANT = re.compile(r"_(fp16|q8|int8|uint8|q4|q4f16|bnb4|quantized)$")
 _DATA = re.compile(r"(?<=\.onnx)[._]data(?:_\d+)?$")
