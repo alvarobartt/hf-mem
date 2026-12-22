@@ -218,7 +218,7 @@ async def _input(reader: _Reader, start: int, end: int, graph: Graph) -> None:
         dtype_name, bits = TYPES.get(dtype, ("F32", 32))
         static = math.prod(d for d in dims if d)
         encoder = ".encoder." in name or ".cross_attention_cache." in name
-        graph.cache.append((dtype_name, static * bits // 8, sum(not d for d in dims), encoder))
+        graph.cache.append((dtype_name, static * bits, sum(not d for d in dims), encoder))
 
 
 async def _walk(reader: _Reader, graph: Graph) -> None:
@@ -270,15 +270,15 @@ def kv_cache(
 ) -> tuple[int, str, float] | None:
     if not graph.cache:
         return None
-    per_token = sum(b for _, b, symbolic, encoder in graph.cache if symbolic >= 2 and not encoder)
-    fixed = sum(
-        b * ((encoder_length or max_model_len) if symbolic >= 2 else 1)
-        for _, b, symbolic, encoder in graph.cache
-        if encoder or symbolic < 2
-    )
+    total_bytes = per_token_bits = 0
+    for _, bits, symbolic, encoder in graph.cache:
+        length = 1
+        if symbolic >= 2:
+            if encoder:
+                length = encoder_length or max_model_len
+            else:
+                length = max_model_len
+                per_token_bits += bits
+        total_bytes += (bits * length * batch_size + 7) // 8
     dtypes = [d for d, *_ in graph.cache]
-    return (
-        (per_token * max_model_len + fixed) * batch_size,
-        max(set(dtypes), key=dtypes.count),
-        float(per_token * batch_size),
-    )
+    return total_bytes, max(set(dtypes), key=dtypes.count), per_token_bits * batch_size / 8
