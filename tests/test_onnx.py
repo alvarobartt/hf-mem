@@ -42,6 +42,38 @@ def test_single_file_reads_dtypes_and_the_kv_cache_from_the_graph(tmp_path: Path
         estimate(str(tmp_path), kv_cache_dtype="fp8")
 
 
+@pytest.mark.parametrize("external", [None, "model.onnx_data"])
+def test_packed_low_precision_initializers(tmp_path: Path, external: str | None) -> None:
+    weights = [("scale", 24, [2]), ("u", 25, [5]), ("i", 26, [8]), ("a", 27, [5]), ("b", 28, [8])]
+    write_onnx(str(tmp_path / "model.onnx"), weights, external=external)
+
+    result = estimate(str(tmp_path)).weights
+
+    assert result.params == 28
+    assert result.bytes == 16
+    assert {d: w.bytes for d, w in result.dtypes.items()} == {
+        "F8_E8M0": 2,
+        "U2": 2,
+        "I2": 2,
+        "F6_E2M3": 4,
+        "F6_E3M2": 6,
+    }
+
+
+@pytest.mark.parametrize(("length", "batch_size", "expected_bytes"), [(1, 1, 2), (5, 2, 6)])
+def test_packed_kv_cache_rounds_each_tensor(
+    tmp_path: Path, length: int, batch_size: int, expected_bytes: int
+) -> None:
+    inputs: list[tuple[str, int, list[int | str]]] = [
+        (f"past_key_values.0.{kind}", 26, ["batch", 1, "past_sequence_length", 1]) for kind in ("key", "value")
+    ]
+    write_onnx(str(tmp_path / "model.onnx"), WEIGHTS, inputs)
+
+    cache = some(estimate(str(tmp_path), max_model_len=length, batch_size=batch_size).kv_cache)
+
+    assert (cache.dtype, cache.bytes) == ("I2", expected_bytes)
+
+
 def test_external_data_and_large_inline_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     size = write_onnx(str(tmp_path / "model.onnx"), WEIGHTS, PAST, external="model.onnx_data")
     write_onnx(str(tmp_path / "model_fp16.onnx"), WEIGHTS, PAST)
