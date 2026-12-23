@@ -39,6 +39,9 @@ jobs:
           source .venv/bin/activate
           uv build
 
+      - name: Check source distribution format
+        run: .venv/bin/python .github/scripts/check_sdist.py dist/*.tar.gz
+
       - name: Publish to PyPI
         run: |
           source .venv/bin/activate

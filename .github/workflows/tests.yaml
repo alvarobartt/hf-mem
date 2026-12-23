@@ -23,3 +23,9 @@ jobs:
 
       - name: Run tests
         run: uv run --frozen --python ${{ matrix.python }} --group test pytest -q
+
+      - name: Check source distribution format
+        if: matrix.python == '3.13'
+        run: |
+          uv build --sdist --python ${{ matrix.python }}
+          uv run --no-project --python ${{ matrix.python }} python .github/scripts/check_sdist.py dist/*.tar.gz
