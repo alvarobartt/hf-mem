@@ -54,7 +54,7 @@ _QUANTIZED = {"MatMulNBits": 1, "GatherBlockQuantized": 0}
 @dataclass
 class Graph:
     weights: Weights = field(default_factory=Weights)
-    cache: list[tuple[str, int, int, bool]] = field(default_factory=list)
+    cache: list[tuple[str, int, bool, bool]] = field(default_factory=list)
     packed: dict[str, int] = field(default_factory=dict)
 
 
@@ -189,20 +189,22 @@ async def _node(reader: _Reader, start: int, end: int, graph: Graph) -> None:
         graph.packed[inputs[_QUANTIZED[op]]] = 8 // bits
 
 
-async def _dims(reader: _Reader, start: int, end: int) -> list[int | None]:
-    dims: list[int | None] = []
+async def _dims(reader: _Reader, start: int, end: int) -> list[int | str | None]:
+    dims: list[int | str | None] = []
     async for number, _, a, b in reader.fields(start, end):
         if number == 1:
-            value = None
-            async for key, wire, v, _ in reader.fields(a, b):
+            value: int | str | None = None
+            async for key, wire, v, end_pos in reader.fields(a, b):
                 if key == 1 and wire == 0:
                     value = v
+                elif key == 2 and wire == 2:
+                    value = (await reader.read(v, end_pos - v)).decode(errors="replace")
             dims.append(value)
     return dims
 
 
 async def _input(reader: _Reader, start: int, end: int, graph: Graph) -> None:
-    name, dtype, dims = "", 0, list[int | None]()
+    name, dtype, dims = "", 0, list[int | str | None]()
     async for number, _, a, b in reader.fields(start, end):
         if number == 1:
             name = (await reader.read(a, b - a)).decode(errors="replace")
@@ -216,9 +218,14 @@ async def _input(reader: _Reader, start: int, end: int, graph: Graph) -> None:
                             dims = await _dims(reader, e, f)
     if re.match(_CACHE_NAME, name.encode()) and dims:
         dtype_name, bits = TYPES.get(dtype, ("F32", 32))
-        static = math.prod(d for d in dims if d)
+        static = math.prod(d for d in dims if isinstance(d, int) and d)
+        # With a fixed batch the sequence may be the only symbolic axis.
+        # Fall back to the previous two-dynamic-axis heuristic for unnamed axes.
+        dynamic_length = any(isinstance(d, str) and d.endswith("sequence_length") for d in dims) or (
+            sum(not isinstance(d, int) or not d for d in dims) >= 2
+        )
         encoder = ".encoder." in name or ".cross_attention_cache." in name
-        graph.cache.append((dtype_name, static * bits, sum(not d for d in dims), encoder))
+        graph.cache.append((dtype_name, static * bits, dynamic_length, encoder))
 
 
 async def _walk(reader: _Reader, graph: Graph) -> None:
@@ -271,9 +278,9 @@ def kv_cache(
     if not graph.cache:
         return None
     total_bytes = per_token_bits = 0
-    for _, bits, symbolic, encoder in graph.cache:
+    for _, bits, dynamic_length, encoder in graph.cache:
         length = 1
-        if symbolic >= 2:
+        if dynamic_length:
             if encoder:
                 length = encoder_length or max_model_len
             else:
