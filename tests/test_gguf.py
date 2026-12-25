@@ -200,6 +200,29 @@ def test_format_picks_the_weights(tmp_path: Path) -> None:
         run(str(tmp_path), format="gguf")
 
 
+@pytest.mark.parametrize(
+    ("file", "files"),
+    [
+        ("checkpoint.safetensors", ("checkpoint.safetensors",)),
+        (
+            "fp16/checkpoint-00001-of-00002.safetensors",
+            ("fp16/checkpoint-00001-of-00002.safetensors", "fp16/checkpoint-00002-of-00002.safetensors"),
+        ),
+    ],
+)
+def test_select_custom_safetensors_with_gguf_present(tmp_path: Path, file: str, files: tuple[str, ...]) -> None:
+    for path in files:
+        write_safetensors(str(tmp_path / path), llama_tensors())
+    write_json(str(tmp_path / "config.json"), llama_config())
+    write_gguf(str(tmp_path / "model-Q4_K_M.gguf"), {**ARCH, **TOKENIZER}, TENSORS)
+
+    result = estimate(str(tmp_path), file=file)
+
+    assert result.format == "safetensors"
+    assert result.weights.bytes == estimate(str(tmp_path), file=file, format="safetensors").weights.bytes
+    assert estimate(str(tmp_path)).format == "gguf"
+
+
 def test_quantization_tags_and_mmproj(tmp_path: Path) -> None:
     for name in ("m-Q4_K_M", "m-UD-Q4_K_M", "m-BF16", "mmproj-m-BF16", "mmproj-m-Q8_0"):
         write_gguf(str(tmp_path / f"{name}.gguf"), {**ARCH, **TOKENIZER}, TENSORS)

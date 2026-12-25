@@ -116,6 +116,19 @@ def test_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str
     assert data["total"] == data["weights"]["bytes"] + data["kv_cache"]["bytes"] + data["overhead"]["bytes"]
 
 
+def test_file_selects_custom_safetensors_in_mixed_repo(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    write_safetensors(str(tmp_path / "checkpoint.safetensors"), llama_tensors())
+    write_json(str(tmp_path / "config.json"), llama_config())
+    write_gguf(str(tmp_path / "model-Q4_K_M.gguf"), ARCH, TENSORS)
+
+    code, out, err = cli(monkeypatch, capsys, str(tmp_path), "--file", "checkpoint.safetensors", "-o", "json")
+
+    assert code == 0, err
+    assert json.loads(out)["format"] == "safetensors"
+
+
 def test_nvfp4_indexer_and_mtp_options(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
 ) -> None:

@@ -1164,6 +1164,8 @@ async def arun(
         gguf = _gguf.gguf_paths(source.files)
         onnx = [p for p in source.files if p.endswith(".onnx")]
         target = file.strip("/") if file is not None else None
+        if format is None and target is not None and target.endswith(".safetensors"):
+            format = "safetensors"
         wants_gguf = target is not None and (
             target.endswith(".gguf")
             or any(p.startswith(target + "/") for p in gguf)
