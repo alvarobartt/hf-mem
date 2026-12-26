@@ -60,6 +60,8 @@ CACHE_TYPES = ("F16", "BF16", "F32", "Q8_0", "Q4_0", "Q4_1", "IQ4_NL", "Q5_0", "
 
 _SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 _SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "gemma3n": 5, "cohere2": 4}
+# llama.cpp hardcodes the number of layers with their own KV cache for these, instead of reading it from the file
+_KV_LAYERS = {"gemma3n": 20}
 
 
 _U64 = struct.Struct("<Q").unpack_from
@@ -313,15 +315,9 @@ def kv_cache(
     else:
         interval = metadata.get(f"{arch}.full_attention_interval")
         kv_heads = [kv_heads if not interval or (i + 1) % interval == 0 else 0 for i in range(blocks)]
-
-    if rank := metadata.get(f"{arch}.attention.kv_lora_rank"):
-        rope = metadata.get(f"{arch}.rope.dimension_count", 0)
-        widths = [(rank + rope) if h else 0 for h in kv_heads]
-    else:
-        embedding = metadata.get(f"{arch}.embedding_length", 0)
-        key = metadata.get(f"{arch}.attention.key_length", embedding // heads if heads else 0)
-        value = metadata.get(f"{arch}.attention.value_length", key)
-        widths = [h * (key + value) for h in kv_heads]
+    # the last layers reuse the KV cache of an earlier one
+    own = _KV_LAYERS.get(arch, blocks - metadata.get(f"{arch}.attention.shared_kv_layers", 0))
+    kv_heads = [h if i < own else 0 for i, h in enumerate(kv_heads)]
 
     window = metadata.get(f"{arch}.attention.sliding_window")
     pattern = metadata.get(f"{arch}.attention.sliding_window_pattern")
@@ -331,6 +327,18 @@ def kv_cache(
         sliding = [(i + 1) % _SWA_PATTERN[arch] != 0 for i in range(blocks)]
     else:
         sliding = [False] * blocks
+
+    if rank := metadata.get(f"{arch}.attention.kv_lora_rank"):
+        rope = metadata.get(f"{arch}.rope.dimension_count", 0)
+        widths = [(rank + rope) if h else 0 for h in kv_heads]
+    else:
+        embedding = metadata.get(f"{arch}.embedding_length", 0)
+        key = metadata.get(f"{arch}.attention.key_length", embedding // heads if heads else 0)
+        value = metadata.get(f"{arch}.attention.value_length", key)
+        key_swa = metadata.get(f"{arch}.attention.key_length_swa", key)
+        value_swa = metadata.get(f"{arch}.attention.value_length_swa", value)
+        widths = [h * (key_swa + value_swa if s else key + value) for h, s in zip(kv_heads, sliding)]
+
     swa_tokens = (
         max_model_len if full_sliding_window_cache else min(max_model_len, (window or max_model_len) + 512)
     )

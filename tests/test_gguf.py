@@ -107,6 +107,30 @@ def test_kv_cache_variants() -> None:
     assert layers == {"full": 1, "sliding": 3, "state": 0, "none": 0}
     assert size == (4096 + 3 * (64 + 512)) * 2 * 64 * 2
 
+    shared = {**swa, "llama.attention.shared_kv_layers": 2}
+    size, layers = some(_gguf.kv_cache(shared, 4096, 1, "F16"))
+    assert layers == {"full": 0, "sliding": 2, "state": 0, "none": 2}
+    assert size == 2 * (64 + 512) * 2 * 64 * 2
+
+    narrow = {**swa, "llama.attention.key_length": 32, "llama.attention.value_length": 32}
+    narrow |= {"llama.attention.key_length_swa": 16, "llama.attention.value_length_swa": 16}
+    size, _ = some(_gguf.kv_cache(narrow, 4096, 1, "F16"))
+    assert size == (4096 * 64 + 3 * (64 + 512) * 32) * 2 * 2
+
+    gemma3n = {
+        "general.architecture": "gemma3n",
+        "gemma3n.block_count": 35,
+        "gemma3n.embedding_length": 2048,
+        "gemma3n.attention.head_count": 8,
+        "gemma3n.attention.head_count_kv": 2,
+        "gemma3n.attention.key_length": 256,
+        "gemma3n.attention.value_length": 256,
+        "gemma3n.attention.sliding_window": 512,
+    }
+    size, layers = some(_gguf.kv_cache(gemma3n, 32768, 1, "F16"))
+    assert layers == {"full": 4, "sliding": 16, "state": 0, "none": 15}
+    assert size == (4 * 32768 + 16 * (512 + 512)) * 2 * 512 * 2
+
     assert _gguf.kv_cache({"general.architecture": "clip"}, 100, 1, "F16") is None
 
 
