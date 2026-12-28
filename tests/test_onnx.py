@@ -249,3 +249,26 @@ def test_decoder_with_past_and_encoder_caches(
     assert result.file == "onnx/encoder_model+decoder_model+decoder_with_past_model"
     per_token = 2 * 2 * 16 * 4
     assert some(result.kv_cache).bytes == per_token * 100 + per_token * 10
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize(
+    ("batch_axis", "length_axis", "expected_tokens"),
+    [(1, "past_sequence_length", 1024), ("batch", 32, 32)],
+)
+def test_cache_with_only_one_symbolic_axis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    large: bool,
+    batch_axis: int | str,
+    length_axis: int | str,
+    expected_tokens: int,
+) -> None:
+    inputs: list[tuple[str, int, list[int | str]]] = [
+        (f"past_key_values.0.{kind}", 10, [batch_axis, 2, length_axis, 16]) for kind in ("key", "value")
+    ]
+    write_onnx(str(tmp_path / "model.onnx"), WEIGHTS, inputs)
+    if large:
+        monkeypatch.setattr(_onnx, "SMALL_FILE", 1)
+    result = some(estimate(str(tmp_path), max_model_len=1024).kv_cache)
+    assert result.bytes == 2 * 2 * expected_tokens * 16 * 2
