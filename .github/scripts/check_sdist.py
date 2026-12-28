@@ -4,7 +4,7 @@ import tarfile
 
 class PaxTarInfo(tarfile.TarInfo):
     @classmethod
-    def frombuf(cls, buf: bytes, encoding: str, errors: str) -> "PaxTarInfo":
+    def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> "PaxTarInfo":
         member = super().frombuf(buf, encoding, errors)
         # PAX uses POSIX headers and only needs extended records for extra metadata.
         if buf[257:265] != tarfile.POSIX_MAGIC or member.type in tarfile.GNU_TYPES:
