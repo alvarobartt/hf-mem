@@ -43,6 +43,18 @@ def test_single_file_reads_dtypes_and_the_kv_cache_from_the_graph(tmp_path: Path
 
 
 @pytest.mark.parametrize("external", [None, "model.onnx_data"])
+def test_complex_initializers(tmp_path: Path, external: str | None) -> None:
+    weights = [("spectrum", 14, [2, 3]), ("scale", 15, [])]
+    write_onnx(str(tmp_path / "model.onnx"), weights, external=external)
+
+    result = estimate(str(tmp_path)).weights
+
+    assert result.params == 7
+    assert result.bytes == 64
+    assert {d: w.bytes for d, w in result.dtypes.items()} == {"C64": 48, "C128": 16}
+
+
+@pytest.mark.parametrize("external", [None, "model.onnx_data"])
 def test_packed_low_precision_initializers(tmp_path: Path, external: str | None) -> None:
     weights = [("scale", 24, [2]), ("u", 25, [5]), ("i", 26, [8]), ("a", 27, [5]), ("b", 28, [8])]
     write_onnx(str(tmp_path / "model.onnx"), weights, external=external)
